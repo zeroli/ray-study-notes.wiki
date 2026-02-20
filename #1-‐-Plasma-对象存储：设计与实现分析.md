@@ -6,9 +6,9 @@ Plasma 是 Ray 的**共享内存对象存储系统**，用于在同一节点的�
 
 | 组件 | 进程 | 职责 |
 |------|------|------|
-| **Plasma Store** | 独立守护进程 | 本地对象的存储与管理 |
-| **Plasma Manager** | 独立守护进程 | 跨节点对象传输与全局对象定位 |
-| **Plasma Client** | 链接到 Worker 进程 | 客户端 API，与 Store/Manager 通信 |
+| Plasma Store | 独立守护进程 | 本地对象的存储与管理 |
+| Plasma Manager | 独立守护进程 | 跨节点对象传输与全局对象定位 |
+| Plasma Client | 链接到 Worker 进程 | 客户端 API，与 Store/Manager 通信 |
 
 ---
 
@@ -205,3 +205,73 @@ ray.get(object_id)
 | **容错** | 对象重建（通过 lineage 重新执行任务） |
 | **分布式** | Manager 间 TCP 传输，Redis 全局对象表 |
 | **事件驱动** | 基于 ae.c (Redis 事件循环库) 的单线程模型 |
+
+----------------------------------------------------------
+
+## 为什么先 fetch 再 get？
+
+关键在于 **`fetch` 是非阻塞的**，而 **`get` (即 `plasma_get`) 会阻塞等待**。先 fetch 是一种**流水线优化（pipelining）**。
+
+### 执行时序分析
+
+`get_object` 的实际流程是这样的：
+
+```
+第1步: fetch(all_ids)           ← 非阻塞，立刻返回
+第2步: get(all_ids, timeout=0)  ← timeout=0，立刻返回已有的结果
+第3步: 对未就绪的对象循环 { reconstruct + fetch + get(timeout=1s) }
+```
+
+### 这样设计的三个原因
+
+**1. fetch 是"发信号"，get 是"拿数据"——职责不同**
+
+- `plasma_fetch` → 发给 **Plasma Manager**，让它去 **查 Redis 对象表 + 向远程节点发起 TCP 传输**
+- `plasma_get` → 发给 **Plasma Store**，从本地共享内存拿数据
+
+两者走的是**不同的 Unix socket**（见 plasma_client.cc 中 `PlasmaConnection` 的 `store_conn` vs `manager_conn`），完全独立。
+
+**2. 尽早触发远程传输，减少等待时间**
+
+如果不先 fetch，而是直接 `get` 并阻塞等待：
+
+```
+❌ 不好的方式：
+  get(timeout=1s) → 等1秒 → 发现对象不在本地 → 才发 fetch → 再等传输...
+```
+
+先 fetch 再 get：
+
+```
+✅ 实际方式：
+  fetch()         → 立刻启动远程传输（非阻塞，0ms）
+  get(timeout=0)  → 立刻取回已在本地的对象（0ms）
+  ---- 此时远程传输可能已经在并行进行了 ----
+  对剩余对象: reconstruct + fetch + get(timeout=1s)
+```
+
+**fetch 提前触发了网络传输，而 `get(timeout=0)` 同时把已经在本地的对象零开销取回。**两者并行，节省了时间。
+
+**3. fetch 对本地对象是空操作（no-op）**
+
+从 `plasma_fetch` 的文档（plasma_client.h）可以看到：
+
+> *"For an object that is available in the local Plasma Store, this method will not do anything."*
+
+所以对本地已有的对象，fetch 没有任何开销。它只对**远程对象**有意义——查表 + 发起传输。而这正是需要尽早做的事情。
+
+### 总结
+
+```
+fetch ──→ "嘿 Manager，这些对象如果不在本地，赶紧去远端拉过来"（非阻塞，启动传输）
+  │
+  │  同时
+  ▼
+get(0) ──→ "Store，把本地已有的对象立刻给我"（timeout=0，不等待）
+  │
+  │  对于剩余不在本地的对象
+  ▼
+循环 { reconstruct + fetch + get(1s) } ──→ 等远端数据到达
+```
+
+本质是一种**异步预取 + 乐观读取**的模式：先乐观地kick-off所有远程传输，再尝试本地取，最后才对真正缺失的对象进入阻塞等待。这避免了"先阻塞 get → 超时 → 才想起来要 fetch"的串行延迟。
